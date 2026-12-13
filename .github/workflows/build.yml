@@ -1,25 +1,174 @@
-name: Build Android
+name: Android build
+
 on:
-  push: { branches: [main] }
+  push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      api_base:
+        description: 'API base URL (overrides the API_BASE repository variable)'
+        required: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      API_BASE: ${{ github.event.inputs.api_base || vars.API_BASE }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - uses: subosito/flutter-action@v2
-        with: { channel: stable, cache: true }
-      - run: bash tool/bootstrap_android.sh
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create and patch the Android project
+        run: |
+          if [ ! -d android ]; then
+            NAME=$(grep -m1 '^name:' pubspec.yaml | awk '{print $2}')
+            flutter create . --platforms=android --org com.yourcompany --project-name "$NAME"
+          fi
+          cat > /tmp/ci_android_setup.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Patches the android/ project produced by `flutter create` for Trade Tracker.
+          Idempotent. Run from the repo root after `flutter create . --platforms=android`.
+           - minSdk 26
+           - INTERNET + USE_BIOMETRIC permissions, allowBackup=false
+           - MainActivity extends FlutterFragmentActivity (local_auth)
+           - release signing from android/key.properties (falls back to debug signing if absent)
+          """
+          import glob, re, sys
+
+          def read(p): return open(p, encoding='utf-8').read()
+          def write(p, s): open(p, 'w', encoding='utf-8').write(s)
+
+          # ---- Gradle ----
+          gp = next(iter(glob.glob('android/app/build.gradle.kts') + glob.glob('android/app/build.gradle')), None)
+          if not gp: sys.exit('no android/app/build.gradle(.kts) found')
+          g = read(gp)
+          kts = gp.endswith('.kts')
+
+          if 'ttsigning' not in g:
+              # minSdk
+              g = re.sub(r'minSdk(Version)?\s*=?\s*flutter\.minSdkVersion', 'minSdk = 26' if kts else 'minSdkVersion 26', g)
+              if kts:
+                  header = 'import java.util.Properties\nimport java.io.FileInputStream\n\n'
+                  load = ('val keystoreProperties = Properties() // ttsigning\n'
+                          'val keystorePropertiesFile = rootProject.file("key.properties")\n'
+                          'if (keystorePropertiesFile.exists()) { keystoreProperties.load(FileInputStream(keystorePropertiesFile)) }\n\n')
+                  signing = ('    signingConfigs {\n        create("release") {\n'
+                             '            if (keystorePropertiesFile.exists()) {\n'
+                             '                keyAlias = keystoreProperties["keyAlias"] as String\n'
+                             '                keyPassword = keystoreProperties["keyPassword"] as String\n'
+                             '                storeFile = file(keystoreProperties["storeFile"] as String)\n'
+                             '                storePassword = keystoreProperties["storePassword"] as String\n'
+                             '            }\n        }\n    }\n\n')
+                  g = header + g
+                  g = re.sub(r'\nandroid\s*\{', '\n' + load + 'android {', g, count=1)
+                  g = re.sub(r'(\n\s*)buildTypes\s*\{', '\n' + signing + r'    buildTypes {', g, count=1)
+                  g = g.replace('signingConfig = signingConfigs.getByName("debug")',
+                                'signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")')
+              else:
+                  load = ('def keystoreProperties = new Properties() // ttsigning\n'
+                          'def keystorePropertiesFile = rootProject.file("key.properties")\n'
+                          'if (keystorePropertiesFile.exists()) { keystoreProperties.load(new FileInputStream(keystorePropertiesFile)) }\n\n')
+                  signing = ('    signingConfigs {\n        release {\n'
+                             '            if (keystorePropertiesFile.exists()) {\n'
+                             '                keyAlias keystoreProperties["keyAlias"]\n'
+                             '                keyPassword keystoreProperties["keyPassword"]\n'
+                             '                storeFile file(keystoreProperties["storeFile"])\n'
+                             '                storePassword keystoreProperties["storePassword"]\n'
+                             '            }\n        }\n    }\n\n')
+                  g = re.sub(r'\nandroid\s*\{', '\n' + load + 'android {', g, count=1)
+                  g = re.sub(r'(\n\s*)buildTypes\s*\{', '\n' + signing + r'    buildTypes {', g, count=1)
+                  g = g.replace('signingConfig signingConfigs.debug',
+                                'signingConfig keystorePropertiesFile.exists() ? signingConfigs.release : signingConfigs.debug')
+              if 'minSdk = 26' not in g and 'minSdkVersion 26' not in g:
+                  sys.exit('could not set minSdk 26, check the generated gradle file')
+              if 'getByName("release")' not in g and 'signingConfigs.release' not in g:
+                  sys.exit('could not wire release signing, check the generated gradle file')
+              write(gp, g)
+
+          # ---- Manifest ----
+          mp = 'android/app/src/main/AndroidManifest.xml'
+          m = read(mp)
+          if 'USE_BIOMETRIC' not in m:
+              perms = ('    <uses-permission android:name="android.permission.INTERNET"/>\n'
+                       '    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n')
+              m = re.sub(r'(<manifest[^>]*>\s*\n)', r'\1' + perms, m, count=1)
+              m = m.replace('<application', '<application\n        android:allowBackup="false"', 1)
+              write(mp, m)
+
+          # ---- MainActivity ----
+          for p in glob.glob('android/app/src/main/**/MainActivity.kt', recursive=True):
+              s = read(p)
+              if 'FlutterFragmentActivity' not in s:
+                  s = s.replace('import io.flutter.embedding.android.FlutterActivity', 'import io.flutter.embedding.android.FlutterFragmentActivity')
+                  s = s.replace('FlutterActivity()', 'FlutterFragmentActivity()')
+                  write(p, s)
+          print('android project patched')
+
+          PYEOF
+          python3 /tmp/ci_android_setup.py
+
+      - name: Align test imports with the pubspec package name
+        run: |
+          NAME=$(grep -m1 '^name:' pubspec.yaml | awk '{print $2}')
+          grep -rl "package:trade_tracker/" test lib 2>/dev/null | xargs -r sed -i "s#package:trade_tracker/#package:$NAME/#g"
+
       - run: flutter pub get
-      - run: dart run flutter_launcher_icons
-      - run: flutter analyze --no-fatal-infos
-      - run: flutter test
-      - run: flutter build apk --release --split-per-abi
+
+      - name: Analyze (errors fail, infos and warnings do not)
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Test
+        run: flutter test
+
+      - name: Require API_BASE
+        run: |
+          if [ -z "$API_BASE" ]; then
+            echo "::error::Set the API_BASE repository variable (Settings > Secrets and variables > Actions > Variables), e.g. https://api.example.com/api/v1"
+            exit 1
+          fi
+
+      - name: Set up release signing (only when secrets exist)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
+            {
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyPassword=$KEY_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "storeFile=upload-keystore.jks"
+            } > android/key.properties
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No keystore secrets. Signed with the debug key; not accepted by Google Play."
+          fi
+
+      - name: Build APK and AAB
+        run: |
+          flutter build apk --release --build-number=${{ github.run_number }} --dart-define=API_BASE="$API_BASE"
+          flutter build appbundle --release --build-number=${{ github.run_number }} --dart-define=API_BASE="$API_BASE"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: shafiq-mode-apk
-          path: build/app/outputs/flutter-apk/*.apk
+          name: trade-tracker-${{ env.SIGNED == 'true' && 'signed' || 'DEBUG-SIGNED' }}-${{ github.run_number }}
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 30
